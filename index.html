@@ -72,6 +72,8 @@ button .ic{vertical-align:-.22em}
 .mbox h3{margin:0 0 6px;font-size:18px}
 .mbox p{margin:0;color:var(--mu);font-size:14px}
 .mbox .row button{flex:1}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:5px;background:#cbd5e1;vertical-align:1px}
+.dot.ok{background:#4ade80}.dot.wa{background:#fbbf24}.dot.bd{background:#f87171}
 </style>
 </head>
 <body>
@@ -89,7 +91,7 @@ button .ic{vertical-align:-.22em}
 <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
 </defs></svg>
 <header>
-  <div><b><svg class="ic"><use href="#i-wallet"/></svg> Payment Tracker</b><small>Dost &amp; Family ka hisaab</small></div>
+  <div><b><svg class="ic"><use href="#i-wallet"/></svg> Payment Tracker</b><small id="sync">Dost &amp; Family ka hisaab</small></div>
   <button id="inst"><svg class="ic"><use href="#i-download"/></svg> Install</button>
 </header>
 
@@ -150,9 +152,11 @@ button .ic{vertical-align:-.22em}
 <div id="toast"></div>
 
 <script>
-var KEY="payTrackerV1",L=[],editId=null,pend=null,editR=null,pendR=null;
-try{L=JSON.parse(localStorage.getItem(KEY)||"[]")}catch(e){L=[]}
-function save(){try{localStorage.setItem(KEY,JSON.stringify(L))}catch(e){}}
+/* ===== SETTINGS (Google Sheet backend) ===== */
+var SYNC_URL="https://script.google.com/macros/s/AKfycbwPbCG_EJI-LySZVmZTTTogOfdgXUuWV87Xkb6RE3yDSA9NAzjsyqfxnhOG-y7ITZQ5iQ/exec";   // Apps Script Web App URL
+var SYNC_KEY="badalkar-apna-secret-likho";   // Code.gs wali API_KEY ke barabar hona chahiye
+/* =========================================== */
+var KEY="payTrackerV1",L=[],editId=null,editR=null,syncing=false,again=false,lastErr="";
 var $=function(i){return document.getElementById(i)};
 function IC(n){return'<svg class="ic"><use href="#i-'+n+'"/></svg>'}
 var askCb=null;
@@ -165,12 +169,90 @@ document.addEventListener("keydown",function(e){if(e.key==="Escape")closeAsk()})
 function uid(){return Date.now().toString(36)+Math.random().toString(36).slice(2,6)}
 function inr(x){return "₹"+Number(x).toLocaleString("en-IN")}
 function esc(s){return String(s).replace(/[&<>"]/g,function(c){return{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]})}
-function ret(l){return l.returns.reduce(function(s,r){return s+r.amt},0)}
 function fd(d){if(!d)return"-";var x=d.split("-");return x[2]+"/"+x[1]+"/"+x[0]}
 function ft(t){if(!t)return"";var h=+t.slice(0,2),m=t.slice(3,5);return(h%12||12)+":"+m+(h>=12?" PM":" AM")}
 function today(){var d=new Date();return d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0")}
 function nowT(){var d=new Date();return String(d.getHours()).padStart(2,"0")+":"+String(d.getMinutes()).padStart(2,"0")}
 function toast(s){var t=$("toast");t.textContent=s;t.classList.add("on");setTimeout(function(){t.classList.remove("on")},2000)}
+
+/* ---------- local data ---------- */
+function save(){try{localStorage.setItem(KEY,JSON.stringify(L))}catch(e){}}
+function touch(o){o.u=Date.now();o.d=1}               /* d=1 : abhi sheet me bhejna baaki hai */
+function vis(){return L.filter(function(l){return !l.del})}
+function rets(l){return l.returns.filter(function(r){return !r.del})}
+function ret(l){return rets(l).reduce(function(s,r){return s+r.amt},0)}
+(function(){
+  try{L=JSON.parse(localStorage.getItem(KEY)||"[]")}catch(e){L=[]}
+  if(!Array.isArray(L))L=[];
+  var n=Date.now();
+  L.forEach(function(l){if(!l.returns)l.returns=[];if(!l.u){l.u=n;l.d=1}l.returns.forEach(function(r){if(!r.u){r.u=n;r.d=1}})});
+})();
+
+/* ---------- Google Sheet sync ---------- */
+function pending(){var n=0;L.forEach(function(l){if(l.d)n++;l.returns.forEach(function(r){if(r.d)n++})});return n}
+function status(){
+  var el=$("sync");
+  if(!SYNC_URL){el.textContent="Dost & Family ka hisaab";return}
+  var p=pending(),h;
+  if(syncing)h='<i class="dot wa"></i>Sync ho raha hai...';
+  else if(!navigator.onLine)h='<i class="dot"></i>Offline'+(p?" • "+p+" pending":"");
+  else if(lastErr)h='<i class="dot bd"></i>Sync error'+(p?" • "+p+" pending":"");
+  else if(p)h='<i class="dot wa"></i>'+p+" pending";
+  else h='<i class="dot ok"></i>Synced';
+  el.innerHTML=h;
+}
+function copyL(l,s){l.name=String(s.name||"");l.phone=String(s.phone||"");l.amt=Number(s.amt)||0;l.date=String(s.date||"");l.time=String(s.time||"");l.mode=String(s.mode||"Cash");l.u=Number(s.u)||0;l.del=s.del?1:0}
+function copyR(r,s){r.amt=Number(s.amt)||0;r.date=String(s.date||"");r.mode=String(s.mode||"Cash");r.u=Number(s.u)||0;r.del=s.del?1:0}
+function merge(j){
+  var byId={},rm={};
+  L.forEach(function(l){byId[l.id]=l;l.returns.forEach(function(r){rm[r.id]={l:l,r:r}})});
+  (j.payments||[]).forEach(function(s){
+    var l=byId[s.id];
+    if(!l){l={id:s.id,returns:[]};copyL(l,s);L.push(l);byId[s.id]=l}
+    else if(!l.d&&Number(s.u)>l.u)copyL(l,s);
+  });
+  (j.returns||[]).forEach(function(s){
+    var tl=byId[s.lid],t=rm[s.id];
+    if(!tl)return;
+    if(!t){var r={id:s.id};copyR(r,s);tl.returns.push(r);rm[s.id]={l:tl,r:r}}
+    else if(!t.r.d&&Number(s.u)>t.r.u){
+      copyR(t.r,s);
+      if(t.l!==tl){t.l.returns=t.l.returns.filter(function(x){return x!==t.r});tl.returns.push(t.r);t.l=tl}
+    }
+  });
+  L.sort(function(a,b){return (b.date+b.time)<(a.date+a.time)?-1:(b.date+b.time)>(a.date+a.time)?1:0});
+}
+function sync(){
+  if(!SYNC_URL)return;
+  if(syncing){again=true;return}
+  if(!navigator.onLine){status();return}
+  syncing=true;lastErr="";status();
+  var sent={},pl=[],rl=[];
+  L.forEach(function(l){
+    if(l.d){pl.push({id:l.id,name:l.name,phone:l.phone,amt:l.amt,date:l.date,time:l.time,mode:l.mode,u:l.u,del:l.del?1:0});sent[l.id]=l.u}
+    l.returns.forEach(function(r){if(r.d){rl.push({id:r.id,lid:l.id,amt:r.amt,date:r.date,mode:r.mode,u:r.u,del:r.del?1:0});sent[r.id]=r.u}});
+  });
+  var ctrl=new AbortController(),tm=setTimeout(function(){ctrl.abort()},25000);
+  fetch(SYNC_URL,{method:"POST",headers:{"Content-Type":"text/plain;charset=utf-8"},body:JSON.stringify({key:SYNC_KEY,payments:pl,returns:rl}),signal:ctrl.signal})
+  .then(function(r){return r.json()})
+  .then(function(j){
+    clearTimeout(tm);
+    if(!j.ok)throw new Error(j.error||"error");
+    L.forEach(function(l){
+      if(l.d&&sent[l.id]===l.u)l.d=0;
+      l.returns.forEach(function(r){if(r.d&&sent[r.id]===r.u)r.d=0});
+    });
+    merge(j);save();
+  })
+  .catch(function(e){clearTimeout(tm);lastErr=String((e&&e.message)||e)})
+  .then(function(){syncing=false;status();render();if(again){again=false;sync()}});
+}
+window.addEventListener("online",function(){status();sync()});
+window.addEventListener("offline",status);
+document.addEventListener("visibilitychange",function(){if(!document.hidden)sync()});
+setInterval(function(){if(!document.hidden)sync()},20000);
+
+/* ---------- tabs ---------- */
 function go(tab){
   ["home","add","ret"].forEach(function(k){$("s-"+k).classList.toggle("on",k===tab)});
   document.querySelectorAll("nav button").forEach(function(b){b.classList.toggle("on",b.dataset.tab===tab)});
@@ -178,8 +260,8 @@ function go(tab){
 }
 document.querySelector("nav").onclick=function(e){var b=e.target.closest("button");if(!b)return;if(b.dataset.tab!=="add"&&editId)resetForm();if(b.dataset.tab!=="ret"&&editR)resetRet();go(b.dataset.tab)};
 
+/* ---------- Add / Edit payment ---------- */
 function resetForm(){editId=null;$("n").value=$("p").value=$("a").value="";$("d").value=today();$("t").value=nowT();$("m").value="Cash";$("addB").textContent="Add Karo";$("canB").style.display="none";$("addT").innerHTML=IC("plus")+" Naya Payment Add Karo";$("m1").textContent=""}
-
 $("addB").onclick=function(){
   var n=$("n").value.trim(),p=$("p").value.trim(),a=+$("a").value;
   if(!n){$("m1").textContent="Naam likhiye.";return}
@@ -188,14 +270,16 @@ $("addB").onclick=function(){
   if(editId){
     var l=L.find(function(x){return x.id===editId});
     if(a<ret(l)){$("m1").textContent="Amount wapas mile paise ("+inr(ret(l))+") se kam nahi ho sakta.";return}
-    l.name=n;l.phone=p;l.amt=a;l.date=$("d").value;l.time=$("t").value;l.mode=$("m").value;toast("Update ho gaya");
+    l.name=n;l.phone=p;l.amt=a;l.date=$("d").value;l.time=$("t").value;l.mode=$("m").value;touch(l);toast("Update ho gaya");
   }else{
-    L.unshift({id:uid(),name:n,phone:p,amt:a,date:$("d").value,time:$("t").value,mode:$("m").value,returns:[]});toast("Payment add ho gaya");
+    var nl={id:uid(),name:n,phone:p,amt:a,date:$("d").value,time:$("t").value,mode:$("m").value,returns:[]};
+    touch(nl);L.unshift(nl);toast("Payment add ho gaya");
   }
-  save();resetForm();render();go("home");
+  save();resetForm();render();go("home");sync();
 };
 $("canB").onclick=function(){resetForm();go("home")};
 
+/* ---------- Return ---------- */
 function rinfo(){
   var l=L.find(function(x){return x.id===$("rl").value});
   $("rinfo").innerHTML=l?"Diya "+inr(l.amt)+" • Return "+inr(ret(l))+" • <b class='bad'>Baaki "+inr(l.amt-ret(l))+"</b>":"";
@@ -209,22 +293,23 @@ $("retB").onclick=function(){
   if(!(a>0)){$("m2").textContent="Return amount daaliye.";return}
   var src=null,old=null;
   if(editR){src=L.find(function(x){return x.id===editR.lid});old=src&&src.returns.find(function(r){return r.id===editR.rid})}
-  var bal=l.amt-ret(l)+((old&&src===l)?old.amt:0);
+  var bal=l.amt-ret(l)+((old&&!old.del&&src===l)?old.amt:0);
   if(a>bal){$("m2").textContent="Baaki sirf "+inr(bal)+" hai, usse zyada nahi daal sakte.";return}
   if(old){
     if(src!==l){src.returns=src.returns.filter(function(r){return r.id!==old.id});l.returns.push(old)}
-    old.amt=a;old.date=$("rd").value||today();old.mode=$("rm").value;toast("Return update ho gaya");
+    old.amt=a;old.date=$("rd").value||today();old.mode=$("rm").value;touch(old);toast("Return update ho gaya");
   }else{
-    l.returns.push({id:uid(),amt:a,date:$("rd").value||today(),mode:$("rm").value});toast("Return save ho gaya");
+    var nr={id:uid(),amt:a,date:$("rd").value||today(),mode:$("rm").value};touch(nr);l.returns.push(nr);toast("Return save ho gaya");
   }
-  save();resetRet();render();
+  save();resetRet();render();sync();
 };
 function histHTML(l){
-  return l.returns.length?l.returns.map(function(x){var k=l.id+"|"+x.id;
+  var rs=rets(l);
+  return rs.length?rs.map(function(x){var k=l.id+"|"+x.id;
     return'<div class="ret"><span>'+IC('undo')+' <b>'+inr(x.amt)+'</b> • '+fd(x.date)+' • '+esc(x.mode)+'</span><span class="bt"><button class="s" aria-label="Edit" data-re="'+k+'">'+IC('edit')+'</button><button class="d" aria-label="Remove" data-rd="'+k+'">'+IC('trash')+'</button></span></div>'}).join(""):'<div class="mu" style="padding:8px 0">Abhi koi return nahi hai.</div>';
 }
 function renderHist(){
-  var l=L.find(function(x){return x.id===$("rl").value});
+  var l=vis().find(function(x){return x.id===$("rl").value});
   if(!l){$("rhist").style.display="none";return}
   var r=ret(l),b=l.amt-r,pc=Math.round(r/l.amt*100);
   $("rhist").style.display="";
@@ -240,13 +325,12 @@ function hRet(e){
     rinfo();renderHist();go("ret");return true;
   }
   if(b.dataset.rd){
-    var k=b.dataset.rd;
-    var p=k.split("|"),l2=L.find(function(x){return x.id===p[0]}),r2=l2&&l2.returns.find(function(x){return x.id===p[1]});
+    var p=b.dataset.rd.split("|"),l2=L.find(function(x){return x.id===p[0]}),r2=l2&&l2.returns.find(function(x){return x.id===p[1]});
     if(!r2)return true;
     ask("Return delete karein?",l2.name+" ka "+inr(r2.amt)+" ka return hat jayega, aur Baaki wapas badh jayega.",function(){
-      l2.returns=l2.returns.filter(function(r){return r.id!==p[1]});
-      if(editR&&editR.rid===p[1])resetRet();
-      save();render();toast("Return delete ho gaya")});
+      r2.del=1;touch(r2);
+      if(editR&&editR.rid===r2.id)resetRet();
+      save();render();sync();toast("Return delete ho gaya")});
     return true;
   }
   return false;
@@ -255,16 +339,18 @@ $("rhist").onclick=hRet;
 $("p").oninput=function(){this.value=this.value.replace(/\D/g,"").slice(0,10)};
 $("q").oninput=render;
 
+/* ---------- render ---------- */
 function render(){
-  var tot=0,rt=0;L.forEach(function(l){tot+=l.amt;rt+=ret(l)});
+  var loans=vis(),tot=0,rt=0;
+  loans.forEach(function(l){tot+=l.amt;rt+=ret(l)});
   $("td").textContent=inr(tot);$("tr").textContent=inr(rt);$("tb").textContent=inr(tot-rt);
   var cur=$("rl").value;
-  $("rl").innerHTML=L.length?L.map(function(l){return'<option value="'+l.id+'">'+esc(l.name)+' – '+inr(l.amt)+' ('+fd(l.date)+')</option>'}).join(""):'<option value="">Koi payment nahi</option>';
-  if(cur&&L.some(function(l){return l.id===cur}))$("rl").value=cur;
+  $("rl").innerHTML=loans.length?loans.map(function(l){return'<option value="'+l.id+'">'+esc(l.name)+' – '+inr(l.amt)+' ('+fd(l.date)+')</option>'}).join(""):'<option value="">Koi payment nahi</option>';
+  if(cur&&loans.some(function(l){return l.id===cur}))$("rl").value=cur;
   rinfo();renderHist();
   var q=$("q").value.trim().toLowerCase();
-  var f=L.filter(function(l){return !q||l.name.toLowerCase().indexOf(q)>-1||l.phone.indexOf(q)>-1});
-  if(!f.length){$("list").innerHTML='<div class="empty">'+(L.length?"Kuch nahi mila.":"Abhi koi payment nahi hai.<br>Neeche <b>Add</b> dabakar pehla payment daaliye.")+'</div>';return}
+  var f=loans.filter(function(l){return !q||l.name.toLowerCase().indexOf(q)>-1||l.phone.indexOf(q)>-1});
+  if(!f.length){$("list").innerHTML='<div class="empty">'+(loans.length?"Kuch nahi mila.":"Abhi koi payment nahi hai.<br>Neeche <b>Add</b> dabakar pehla payment daaliye.")+'</div>';return}
   $("list").innerHTML=f.map(function(l){
     var r=ret(l),b=l.amt-r,pc=Math.round(r/l.amt*100);
     var stt=b===0?'<span class="tag ok">'+IC('check')+' Poora Mila</span>':r>0?'<span class="tag wa">Thora Baaki</span>':'<span class="tag bad">Baaki Hai</span>';
@@ -272,7 +358,7 @@ function render(){
     '<div class="mu" style="margin-top:8px">'+IC('cal')+' '+fd(l.date)+' '+ft(l.time)+' &nbsp;<span class="tag">'+esc(l.mode)+'</span></div>'+
     '<div class="st"><div>Diya<b>'+inr(l.amt)+'</b></div><div>Return<b class="ok">'+inr(r)+'</b></div><div>Baaki<b class="bad">'+inr(b)+'</b></div></div>'+
     '<div class="bar"><i style="width:'+pc+'%"></i></div>'+
-    (l.returns.length?histHTML(l):"")+
+    (rets(l).length?histHTML(l):"")+
     '<div class="row">'+(b>0?'<button data-rt="'+l.id+'">'+IC('undo')+' Return</button>':'')+'<button class="s" data-ed="'+l.id+'">'+IC('edit')+' Edit</button><button class="d" data-rm="'+l.id+'">'+IC("trash")+" Remove"+'</button></div></div>';
   }).join("");
 }
@@ -288,18 +374,20 @@ $("list").onclick=function(e){
   }else if(b.dataset.rm){
     var rid=b.dataset.rm,pl=L.find(function(x){return x.id===rid});
     ask("Payment delete karein?",pl.name+" ka "+inr(pl.amt)+" ka payment aur uske saare return hamesha ke liye hat jayenge.",function(){
-      L=L.filter(function(x){return x.id!==rid});save();render();toast("Payment delete ho gaya")});
+      pl.del=1;touch(pl);save();render();sync();toast("Payment delete ho gaya")});
   }
 };
 
-/* PWA: install button + service worker */
+/* ---------- PWA ---------- */
 var dp=null;
 window.addEventListener("beforeinstallprompt",function(e){e.preventDefault();dp=e;$("inst").style.display="block"});
 $("inst").onclick=function(){if(dp){dp.prompt();dp=null;$("inst").style.display="none"}};
 if("serviceWorker" in navigator&&/^https?:$/.test(location.protocol)){
   window.addEventListener("load",function(){try{navigator.serviceWorker.register("sw.js").catch(function(){})}catch(e){}});
 }
-$("rd").value=today();resetForm();render();
+
+/* ---------- start: pehle phone ka data, phir sheet ka data ---------- */
+$("rd").value=today();resetForm();render();status();save();sync();
 </script>
 </body>
 </html>
